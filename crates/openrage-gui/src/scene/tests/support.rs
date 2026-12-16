@@ -98,6 +98,7 @@ pub(super) fn state(dict: ClipDictionary, actors: Vec<SceneActor>) -> State {
         brightest_light: 0.0,
         show_lights: false,
         more: None,
+        water: None,
         subtitles: Vec::new(),
         audio: None,
         output: None,
@@ -111,6 +112,7 @@ pub(super) fn state(dict: ClipDictionary, actors: Vec<SceneActor>) -> State {
         number: 0,
         water_timer: slint::Timer::default(),
         stream: None,
+        painter: None,
     }
 }
 

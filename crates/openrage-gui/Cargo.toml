@@ -9,6 +9,10 @@ license.workspace = true
 name = "openrage-gui"
 path = "src/main.rs"
 
+[features]
+# Reads the windows from crates/openrage-ui/ui when the program starts (see there).
+live-ui = ["openrage-ui/live"]
+
 [dependencies]
 openrage-app = { path = "../openrage-app" }
 openrage-plugins = { path = "../openrage-plugins" }
@@ -22,6 +26,7 @@ rage-formats.workspace = true
 rage-resource.workspace = true
 anyhow.workspace = true
 log = "0.4"
+sys-locale = "0.3"
 rayon.workspace = true
 rfd = "0.15"
 wgpu = "30"

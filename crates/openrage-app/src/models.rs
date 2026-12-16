@@ -15,15 +15,22 @@ use rage_formats::texture::Texture;
 use rage_formats::ytd::TextureDictionary;
 use rage_rpf::vfs::Node;
 
+mod archetype;
 mod bones;
+pub use archetype::add_folder_dictionary;
 mod collision;
+mod detail;
 mod kept;
 mod lean;
+mod livery;
 mod parts;
+mod used;
 
 pub use collision::{load_collision, load_lod};
 pub(crate) use kept::dictionary_at;
 pub use kept::keep_small_on_this_thread;
+pub use livery::Liveries;
+pub use used::{Found, TextureOrigin, UsedTexture};
 
 /// Dictionaries the user added to a model are named with this prefix and win over the model's own textures.
 pub const ADDED_PREFIX: &str = "+ ";
@@ -66,6 +73,12 @@ pub struct LoadedModel {
     pub ped: Option<PedOutfit>,
     /// Material index per drawable and shader.
     shader_material: Vec<Vec<usize>>,
+    /// A GTA V vehicle's colour combinations (`carvariations`).
+    pub paints: Vec<crate::assets::paint::Paint>,
+    /// The combination of [`Self::paints`] the default look shows.
+    pub paint: Option<usize>,
+    /// The pictures a GTA V vehicle's livery layer can show, and which it shows.
+    pub liveries: Liveries,
 }
 
 /// Which outfit of an RDR2 ped a model shows.
@@ -85,6 +98,8 @@ pub struct MaterialSlot {
     pub label: String,
     /// Takes its colour from the paint (vehicle_paint*).
     pub paint: bool,
+    /// Paint on a vehicle's wheels (drawables `wheel_*`): the rim colour.
+    pub wheel: bool,
     /// At least one of its shaders has a colour texture.
     pub textured: bool,
 }
@@ -129,6 +144,9 @@ impl LoadedModel {
             materials: Vec::new(),
             shared: Vec::new(),
             shader_material: Vec::new(),
+            paints: Vec::new(),
+            paint: None,
+            liveries: Liveries::default(),
             skeleton: None,
             expressions: Vec::new(),
             ped: None,
@@ -149,6 +167,9 @@ impl LoadedModel {
             materials: Vec::new(),
             shared: self.shared.clone(),
             shader_material: Vec::new(),
+            paints: Vec::new(),
+            paint: None,
+            liveries: Liveries::default(),
             skeleton: None,
             expressions: Vec::new(),
             ped: None,
@@ -157,14 +178,10 @@ impl LoadedModel {
         Some(model)
     }
 
-    /// Finds a texture by name: embedded in the drawable first, then next to the model.
+    /// Finds a texture by name: embedded in the drawable first, then next to the model
+    /// ([`LoadedModel::find_texture`] also says where it was found).
     pub fn texture<'a>(&'a self, drawable: &'a Drawable, name: &str) -> Option<&'a Texture> {
-        let find = |d: &'a TextureDictionary| d.textures.iter().find(|t| t.name.eq_ignore_ascii_case(name));
-        let added = self.external.iter().filter(|(n, _)| n.starts_with(ADDED_PREFIX)).find_map(|(_, d)| find(d));
-        let own = added
-            .or_else(|| drawable.textures.as_ref().and_then(find))
-            .or_else(|| self.external.iter().find_map(|(_, d)| find(d)));
-        own.or_else(|| self.shared_texture(name).map(|t| &**t))
+        self.find_texture(drawable, name).map(|(t, _)| t)
     }
 
     /// The texture of this name that is shared with other models.
@@ -237,13 +254,38 @@ impl LoadedModel {
         }
     }
 
+    /// Shows livery `index` of [`Self::liveries`] on the livery layers that
+    /// show the current one; `false` (and nothing changes) for one it lacks
+    /// or the one shown already.
+    pub fn choose_livery(&mut self, index: usize) -> bool {
+        let Some(to) = self.liveries.names.get(index).cloned() else { return false };
+        let Some(from) = self.liveries.current_name().map(str::to_owned) else { return false };
+        if index == self.liveries.current {
+            return false;
+        }
+        livery::set_livery(&mut self.drawables, &[from], &to);
+        self.liveries.current = index;
+        true
+    }
+
     /// The default visibility of every part.
     pub fn default_visibility(&self) -> Vec<bool> {
         self.parts.iter().map(|p| p.visible).collect()
     }
 
-    /// Default parts, every material shown in its own colours.
+    /// Default parts, every material shown in its own colours; a vehicle in
+    /// its default colour combination.
     pub fn default_look(&self) -> Look {
+        let mut look = self.plain_look();
+        let paint = self.paint.and_then(|i| self.paints.get(i)).copied();
+        if paint.is_some() {
+            crate::assets::paint::apply(self, &mut look, paint, None);
+        }
+        look
+    }
+
+    /// Default parts, every material shown in its own colours.
+    fn plain_look(&self) -> Look {
         Look {
             parts: self.default_visibility(),
             materials: self
@@ -288,24 +330,39 @@ impl LoadedModel {
         self.collect_materials();
     }
 
+    /// Adds texture dictionaries found elsewhere (named like their file)
+    /// that the model does not have yet, and looks its materials up again.
+    pub fn add_dictionaries(&mut self, dicts: impl IntoIterator<Item = (String, TextureDictionary)>) {
+        for (name, dict) in dicts {
+            if !self.external.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                self.external.push((name, dict));
+            }
+        }
+        self.collect_materials();
+    }
+
     /// Groups materials of all drawables by shader name.
     fn collect_materials(&mut self) {
         let mut materials: Vec<MaterialSlot> = Vec::new();
         let mut shader_material = Vec::new();
-        for (_, d) in &self.drawables {
+        for (name, d) in &self.drawables {
             let mut per_shader = Vec::new();
             for shader in &d.shaders {
                 let textured = shader.base_texture().is_some_and(|t| self.texture(d, t).is_some());
-                let index = match materials.iter().position(|m| m.name_hash == shader.name_hash) {
+                // Paint on the wheels takes the rim colour: a material of its own.
+                let wheel = rage_formats::shaders::is_paint(shader.name_hash) && name.starts_with("wheel");
+                let index = match materials.iter().position(|m| m.name_hash == shader.name_hash && m.wheel == wheel) {
                     Some(i) => {
                         materials[i].textured |= textured;
                         i
                     }
                     None => {
+                        let label = rage_formats::shaders::label(shader.name_hash);
                         materials.push(MaterialSlot {
                             name_hash: shader.name_hash,
-                            label: rage_formats::shaders::label(shader.name_hash),
+                            label: if wheel { format!("{label} (wheels)") } else { label },
                             paint: rage_formats::shaders::is_paint(shader.name_hash),
+                            wheel,
                             textured,
                         });
                         materials.len() - 1
@@ -832,6 +889,9 @@ fn assembled_model(
         materials: Vec::new(),
         shared: Vec::new(),
         shader_material: Vec::new(),
+        paints: Vec::new(),
+        paint: None,
+        liveries: Liveries::default(),
         skeleton,
         expressions: Vec::new(),
         ped: None,
@@ -901,6 +961,7 @@ fn load_gta6(game_dir: &Path, rpf: &rage_rpf::Rpf9, i: usize, vpath: &str) -> Re
         return Ok(model);
     }
     let mut drawables = crate::gta6_models::load(rpf, i)?;
+    crate::gta6_textures::bind_far_terrain(game_dir, &mut drawables);
     let name = vpath.rsplit('/').next().unwrap_or(vpath);
     let plain = crate::gta6_models::wear_skin(game_dir, name, &mut drawables);
     let textures = crate::gta6_textures::for_drawables(game_dir, &drawables);
@@ -939,7 +1000,7 @@ enum Gta5Body {
     /// Drawables and parts, and the dictionaries found inside the file.
     Parts(Assembled, Vec<(String, TextureDictionary)>),
     /// A model that is finished already.
-    Model(LoadedModel),
+    Model(Box<LoadedModel>),
 }
 
 impl Gta5Body {
@@ -961,7 +1022,7 @@ fn load_gta5(
     let file = Gta5File { rpf, id, name: &name, lower: &lower, stem: &stem, res: &res };
     let ((mut drawables, mut parts), mut external) = match gta5_body(game_dir, keys.clone(), &file)? {
         Gta5Body::Parts(assembled, external) => (assembled, external),
-        Gta5Body::Model(model) => return Ok(model),
+        Gta5Body::Model(model) => return Ok(*model),
     };
 
     if lower.ends_with(".yft") {
@@ -969,9 +1030,14 @@ fn load_gta5(
     }
     let dir = rpf.entry(id).parent.unwrap_or(rage_rpf::Rpf7::ROOT);
     add_neighbor_textures(&file, dir, &mut external);
+    let mut liveries = Liveries::default();
     if lower.ends_with(".yft") {
-        add_shared_textures(game_dir, keys, &file, &drawables, &mut external);
+        add_shared_textures(game_dir, keys.clone(), &file, &drawables, &mut external);
+        livery::add_inherited_textures(game_dir, keys.clone(), &stem, &mut external);
+        livery::put_first_livery(&mut drawables, &mut external);
+        liveries = livery::find(&drawables, &external);
     }
+    detail::add(game_dir, keys.clone(), &drawables, &mut external);
     // Peds keep their skeleton in a fragment next to the drawable dictionary.
     let skeleton = drawables.iter().find_map(|(_, d)| d.skeleton.clone()).or_else(|| {
         let tid = rpf.find_child(dir, &format!("{stem}.yft"))?;
@@ -980,7 +1046,16 @@ fn load_gta5(
     if let Some(sk) = &skeleton {
         fit_to_skeleton(&mut drawables, sk);
     }
-    Ok(assembled_model((drawables, parts), external, skeleton))
+    let vehicle = lower.ends_with(".yft") && skeleton.as_ref().is_some_and(|s| s.find_name("chassis").is_some());
+    let mut model = assembled_model((drawables, parts), external, skeleton);
+    model.liveries = liveries;
+    // Weapons: their base picture's alpha picks a palette colour, it is no transparency.
+    crate::assets::tint::bake_palettes(&mut model);
+    if vehicle {
+        model.paints = crate::vehicle_mods::colour_combinations(game_dir, keys, &stem);
+        model.paint = crate::assets::paint::default_index(&model.paints, joaat(&stem.to_ascii_lowercase()));
+    }
+    Ok(model)
 }
 
 /// Builds the drawables and parts of a GTA V model file by its kind.
@@ -1065,7 +1140,7 @@ fn fragment_body(f: &Gta5File) -> Result<Gta5Body> {
     if let Some(sk) = &skeleton {
         fit_to_skeleton(&mut drawables, sk);
     }
-    Ok(Gta5Body::Model(assembled_model((drawables, parts), textures, skeleton)))
+    Ok(Gta5Body::Model(Box::new(assembled_model((drawables, parts), textures, skeleton))))
 }
 
 /// Textures usually live next to the model: adder.yft → adder.ytd (+ vehshare.ytd for vehicles).
@@ -1136,6 +1211,51 @@ fn add_shared_textures(
             external.push((name, dict));
         }
     }
+    add_parent_textures(game_dir, keys, drawables, external);
+}
+
+/// Dictionaries of the base game that vehicles inherit from besides
+/// `vehshare` (as vehicles.meta's `txdRelationships` say): worn paint,
+/// military camouflage, truck interiors.
+const VEHICLE_PARENTS: [&str; 3] = ["vehshare_worn.ytd", "vehshare_army.ytd", "vehshare_truck.ytd"];
+
+/// Loads the [`VEHICLE_PARENTS`] that hold a texture the vehicle's shaders
+/// name and no dictionary loaded so far has.
+fn add_parent_textures(
+    game_dir: &Path,
+    keys: Option<Arc<GtaVKeys>>,
+    drawables: &[(String, Drawable)],
+    external: &mut Vec<(String, TextureDictionary)>,
+) {
+    let mut missing = missing_textures(drawables, external);
+    for name in VEHICLE_PARENTS {
+        if missing.is_empty() {
+            return;
+        }
+        let Some(dict) = base_vehicle_textures(game_dir, keys.clone(), name) else { continue };
+        let before = missing.len();
+        missing.retain(|t| !dict.textures.iter().any(|x| x.name.eq_ignore_ascii_case(t)));
+        if missing.len() < before {
+            external.push((name.to_owned(), dict));
+        }
+    }
+}
+
+/// The textures the drawables' shaders name that neither they nor `external` hold.
+fn missing_textures(drawables: &[(String, Drawable)], external: &[(String, TextureDictionary)]) -> Vec<String> {
+    let held = |d: &Drawable, name: &str| {
+        let has = |dict: &TextureDictionary| dict.textures.iter().any(|t| t.name.eq_ignore_ascii_case(name));
+        d.textures.as_ref().is_some_and(has) || external.iter().any(|(_, dict)| has(dict))
+    };
+    let mut missing: Vec<String> = Vec::new();
+    for (_, d) in drawables {
+        for name in d.shaders.iter().flat_map(|s| &s.textures) {
+            if !held(d, name) && !missing.iter().any(|m| m.eq_ignore_ascii_case(name)) {
+                missing.push(name.clone());
+            }
+        }
+    }
+    missing
 }
 
 /// Makes the meshes of every drawable use the model's skeleton: blend indices
@@ -1393,9 +1513,38 @@ const PED_GROUP_LABELS: &[(&str, &str)] = &[
     ("jbib", "Jacket"),
 ];
 
+/// What [`to_glb_with`] puts into the file besides the meshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlbOptions {
+    /// Every part, also those the look hides.
+    pub all_parts: bool,
+    /// The skeleton, with the meshes bound to it (else all rigid).
+    pub skeleton: bool,
+    /// The textures.
+    pub textures: bool,
+    /// The material colours of the look (paint), as base colour factors.
+    pub colours: bool,
+}
+
+impl Default for GlbOptions {
+    fn default() -> Self {
+        GlbOptions { all_parts: false, skeleton: true, textures: true, colours: true }
+    }
+}
+
 /// Exports the model as shown by `look` as `.glb` (one node per part,
 /// material colours as base colour factors, hidden materials left out).
 pub fn to_glb(model: &LoadedModel, name: &str, look: &Look) -> Option<Vec<u8>> {
+    to_glb_with(model, name, look, GlbOptions::default())
+}
+
+/// Like [`to_glb`], with what goes into the file chosen by `options`.
+pub fn to_glb_with(model: &LoadedModel, name: &str, look: &Look, options: GlbOptions) -> Option<Vec<u8>> {
+    let mut look = look.clone();
+    if options.all_parts {
+        look.parts.iter_mut().for_each(|p| *p = true);
+    }
+    let look = &look;
     let meshes: Vec<(&str, &Drawable)> = model.drawables.iter().map(|(n, d)| (n.as_str(), d)).collect();
     let nodes: Vec<rage_formats::gltf::Node> = model
         .shown(&look.parts)
@@ -1408,9 +1557,9 @@ pub fn to_glb(model: &LoadedModel, name: &str, look: &Look) -> Option<Vec<u8>> {
         name,
         &meshes,
         &nodes,
-        &|d, t| model.texture(&model.drawables[d].1, t),
-        &|d, s| model.tint(look, d, s as u16),
-        &|d| model.export_skeleton(d),
+        &|d, t| model.texture(&model.drawables[d].1, t).filter(|_| options.textures),
+        &|d, s| model.tint(look, d, s as u16).filter(|_| options.colours),
+        &|d| model.export_skeleton(d).filter(|_| options.skeleton),
     ))
 }
 
@@ -1723,6 +1872,9 @@ pub fn load_gta4_members(game: &Path, vpath: &str, wanted: &[(String, u32)]) -> 
             materials: Vec::new(),
             shared: Vec::new(),
             shader_material: Vec::new(),
+            paints: Vec::new(),
+            paint: None,
+            liveries: Liveries::default(),
             skeleton: d.skeleton.clone(),
             expressions: Vec::new(),
             ped: None,

@@ -28,12 +28,15 @@ pub(super) fn headless() {
 pub(super) fn state(content: Content) -> SharedState {
     let entries = match &content {
         Content::Model(m) => part_entries(&m.loaded),
-        Content::Image(_) => Vec::new(),
+        Content::Image(..) => Vec::new(),
     };
     Rc::new(RefCell::new(State {
         content,
         anim: None,
         results: Vec::new(),
+        sources: Vec::new(),
+        links: None,
+        links_timer: slint::Timer::default(),
         anim_timer: slint::Timer::default(),
         entries,
         view: View::default(),
@@ -45,6 +48,7 @@ pub(super) fn state(content: Content) -> SharedState {
         lod: 0,
         fps: std::cell::Cell::new(0.0),
         collision: None,
+        rest: None,
     }))
 }
 
@@ -62,10 +66,10 @@ pub(super) fn harness(content: Content) -> Harness {
 }
 
 pub(super) fn image_harness() -> Harness {
-    harness(Content::Image(slint::Image::default()))
+    harness(Content::Image(slint::Image::default(), None))
 }
 
-fn texture(name: &str) -> Texture {
+pub(super) fn texture(name: &str) -> Texture {
     Texture {
         name: name.into(),
         width: 1,
@@ -157,5 +161,6 @@ pub(super) fn anim_state(dict: ClipDictionary, clip: Option<usize>) -> AnimState
         playing: false,
         speed: 1.0,
         last: Instant::now(),
+        source: String::new(),
     }
 }

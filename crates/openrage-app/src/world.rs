@@ -21,10 +21,12 @@ use rage_formats::math::{self, Mat4};
 
 use crate::detect::collect_rpfs;
 
+mod archetype_textures;
 mod field;
 pub mod lakes;
+pub use archetype_textures::add_archetype_textures;
 mod shared;
-pub use field::{CELL, Field, Levels, NearField, Switches, densest};
+pub use field::{CELL, Field, Levels, NearField, Seen, Sight, Switches, densest};
 
 const CACHE_VERSION: &str = "openrage-world 6";
 
@@ -289,39 +291,71 @@ fn floats<const N: usize>(s: &str) -> Option<[f32; N]> {
     v.try_into().ok()
 }
 
-fn load_cache(path: &Path, index_changed: Option<i64>) -> Option<World> {
+/// The cached world; `index_changed`: only if it is that of the archives as
+/// they are now (`None`: as old as it may be).
+fn load_cache(path: &Path, index_changed: Option<Option<i64>>) -> Option<World> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
-    if lines.next()? != cache_header(index_changed) {
+    let header = lines.next()?;
+    if index_changed.is_some_and(|changed| header != cache_header(changed)) {
         return None;
     }
     let mut w = World::default();
     for line in lines {
-        let f: Vec<&str> = line.split('\t').collect();
-        match f.as_slice() {
-            ["Y", p, lo, hi] => w.maps.push(((*p).to_owned(), floats(lo)?, floats(hi)?)),
-            ["A", name, txd, ydd] => {
-                let a = w.archetypes.entry((*name).to_owned()).or_default();
-                a.textures = (!txd.is_empty()).then(|| (*txd).to_owned());
-                a.drawables = (!ydd.is_empty()).then(|| (*ydd).to_owned());
-            }
-            ["I", vpath] => w.with_interiors.push((*vpath).to_owned()),
-            ["P", child, parent] => {
-                w.parents.insert((*child).to_owned(), (*parent).to_owned());
-            }
-            ["M", name, arch, p, r] => {
-                let o = InteriorObject { archetype: (*arch).to_owned(), position: floats(p)?, rotation: floats(r)? };
-                w.archetypes.entry((*name).to_owned()).or_default().interior.push(o);
-            }
-            _ => {}
-        }
+        read_cache_line(&mut w, line)?;
     }
     Some(w)
+}
+
+/// Adds one line of the cache to `w`; `None` if it is damaged.
+fn read_cache_line(w: &mut World, line: &str) -> Option<()> {
+    let f: Vec<&str> = line.split('\t').collect();
+    match f.as_slice() {
+        ["Y", p, lo, hi] => w.maps.push(((*p).to_owned(), floats(lo)?, floats(hi)?)),
+        ["A", name, txd, ydd] => {
+            let a = w.archetypes.entry((*name).to_owned()).or_default();
+            a.textures = (!txd.is_empty()).then(|| (*txd).to_owned());
+            a.drawables = (!ydd.is_empty()).then(|| (*ydd).to_owned());
+        }
+        ["I", vpath] => w.with_interiors.push((*vpath).to_owned()),
+        ["P", child, parent] => {
+            w.parents.insert((*child).to_owned(), (*parent).to_owned());
+        }
+        ["M", name, arch, p, r] => {
+            let o = InteriorObject { archetype: (*arch).to_owned(), position: floats(p)?, rotation: floats(r)? };
+            w.archetypes.entry((*name).to_owned()).or_default().interior.push(o);
+        }
+        _ => {}
+    }
+    Some(())
 }
 
 /// The world, from the cache or read from the game (and cached). The cache is
 /// rebuilt when the indexed archives changed.
 pub fn load(game_dir: &Path, keys: Option<Arc<GtaVKeys>>) -> Result<World> {
+    if let Some(w) = from_cache(game_dir) {
+        return Ok(w);
+    }
+    let path = cache_path(game_dir).context("no cache directory")?;
+    let world = if crate::detect::is_rdr2_dir(game_dir) { build_listed(game_dir)? } else { build(game_dir, keys)? };
+    let _ = save(&world, &path, index_changed(game_dir));
+    Ok(world)
+}
+
+/// The world as read before, if its cache is still that of the game's archives.
+fn from_cache(game_dir: &Path) -> Option<World> {
+    register_names(game_dir);
+    load_cache(&cache_path(game_dir)?, Some(index_changed(game_dir)))
+}
+
+/// The world as read last, however old: for what changes seldom, like which
+/// texture dictionary an archetype has.
+fn last_read(game_dir: &Path) -> Option<World> {
+    register_names(game_dir);
+    load_cache(&cache_path(game_dir)?, None)
+}
+
+fn register_names(game_dir: &Path) {
     // Archetype names are hashes in the files; the index knows the names.
     if rage_formats::names::registered() == 0
         && let Some(index) = crate::index_path(game_dir).filter(|p| p.exists())
@@ -329,19 +363,14 @@ pub fn load(game_dir: &Path, keys: Option<Arc<GtaVKeys>>) -> Result<World> {
     {
         rage_formats::names::register(names);
     }
-    let path = cache_path(game_dir).context("no cache directory")?;
-    // Rebuilt when the game's archives changed (as the index saw them), not
-    // each time the index merely checked them: building reads every map file
-    // of the game.
-    let index_changed = crate::index_path(game_dir)
+}
+
+/// When the game's archives last changed as the index saw them (not each
+/// time the index merely checked them: building reads every map file).
+fn index_changed(game_dir: &Path) -> Option<i64> {
+    crate::index_path(game_dir)
         .filter(|p| p.exists())
-        .and_then(|p| rage_index::Index::open(&p).ok()?.changed_at().ok().flatten());
-    if let Some(w) = load_cache(&path, index_changed) {
-        return Ok(w);
-    }
-    let world = if crate::detect::is_rdr2_dir(game_dir) { build_listed(game_dir)? } else { build(game_dir, keys)? };
-    let _ = save(&world, &path, index_changed);
-    Ok(world)
+        .and_then(|p| rage_index::Index::open(&p).ok()?.changed_at().ok().flatten())
 }
 
 /// Entities placed within `radius` of `center` (high-detail ones; interiors
@@ -427,9 +456,19 @@ impl LodLinks {
     /// The coarser stand-in of `link`: in this file when the place there holds one of the
     /// next level (a file may hold several levels), else in the `parent` file.
     pub fn parent_of<'a>(&'a self, link: &LodLink, parent: Option<&'a LodLinks>) -> Option<&'a LodLink> {
+        let (in_parent, at) = self.parent_place(link, parent)?;
+        if in_parent { parent?.entities.get(at) } else { self.entities.get(at) }
+    }
+
+    /// Where the coarser stand-in of `link` is ([`Self::parent_of`]): whether
+    /// in the `parent` file, and its place among the entities there.
+    pub fn parent_place(&self, link: &LodLink, parent: Option<&LodLinks>) -> Option<(bool, usize)> {
         let at = link.parent?;
-        let next = |l: &&LodLink| l.level == link.level + 1;
-        self.entities.get(at).filter(next).or_else(|| parent?.entities.get(at).filter(next))
+        let next = |l: &LodLink| l.level == link.level + 1;
+        if self.entities.get(at).is_some_and(next) {
+            return Some((false, at));
+        }
+        parent?.entities.get(at).is_some_and(next).then_some((true, at))
     }
 }
 
@@ -462,13 +501,53 @@ pub fn map_file(world: &World, xml: &str) -> (Vec<MapEntity>, LodLinks) {
     let mut links = LodLinks::default();
     let Some(doc) = parse_doc(xml) else { return (out, links) };
     links.parent = text(doc.root_element(), "parent");
-    let Some(entities) = child(doc.root_element(), "entities") else { return (out, links) };
-    for (index, e) in entities.children().filter(|c| c.has_tag_name("Item")).enumerate() {
+    let entities = child(doc.root_element(), "entities");
+    for (index, e) in entities.iter().flat_map(|e| e.children()).filter(|c| c.has_tag_name("Item")).enumerate() {
         let (link, lod) = lod_of(e, index);
         links.entities.push(link);
         push_entity(world, e, &lod, &mut out);
     }
+    let lists = child(doc.root_element(), "instancedData").and_then(|d| child(d, "PropInstanceList"));
+    for list in lists.iter().flat_map(|l| l.children()).filter(|c| c.has_tag_name("Item")) {
+        push_instances(list, &mut out);
+    }
     (out, links)
+}
+
+/// The objects of a list of instances (`rage__fwPropInstanceListDef`; RDR2's
+/// trees and rocks): one model at many places. Each is a detailed object
+/// that nothing stands in for.
+fn push_instances(list: roxmltree::Node, out: &mut Vec<MapEntity>) {
+    let (Some(archetype), Some(instances)) = (text(list, "archetypeName"), child(list, "InstanceList")) else {
+        return;
+    };
+    let lod_dist = child(list, "lodDist").and_then(|n| n.attribute("value")?.parse::<f32>().ok());
+    let lod_dist = lod_dist.filter(|d| *d > 0.0).unwrap_or(f32::MAX);
+    for instance in instances.children().filter(|c| c.has_tag_name("Item")) {
+        let Some(transform) = child(instance, "InstMat").and_then(|m| rows_matrix(m.text()?)) else { continue };
+        out.push(MapEntity {
+            placed: Placed { archetype: archetype.clone(), transform },
+            high_detail: true,
+            in_interior: false,
+            lod_dist,
+            child_lod_dist: 0.0,
+            stands_in_for_detail: false,
+            has_parent: false,
+            // Not among the entities that others name as their parent.
+            index: usize::MAX,
+        });
+    }
+}
+
+/// The place of an instance from its three rows of four numbers: each row
+/// is one of the model's axes (with its scale), then one coordinate.
+fn rows_matrix(rows: &str) -> Option<Mat4> {
+    let mut r = [0.0f32; 12];
+    let mut numbers = rows.split([',', '\n']).map(str::trim).filter(|n| !n.is_empty());
+    for slot in &mut r {
+        *slot = numbers.next()?.parse().ok()?;
+    }
+    Some([r[0], r[1], r[2], 0.0, r[4], r[5], r[6], 0.0, r[8], r[9], r[10], 0.0, r[3], r[7], r[11], 1.0])
 }
 
 /// What an entity's objects share of its place among the stand-ins.
@@ -527,7 +606,7 @@ fn push_entity(world: &World, e: roxmltree::Node, lod: &EntityLod, out: &mut Vec
     else {
         return;
     };
-    let interior = world.archetypes.get(&arch).map(|a| a.interior.as_slice()).unwrap_or_default();
+    let interior = find_named(&world.archetypes, &arch).map(|(_, a)| a.interior.as_slice()).unwrap_or_default();
     if e.attribute("type") == Some("CMloInstanceDef") || !interior.is_empty() {
         let place = math::from_trs(p, conjugate(r), [1.0; 3]);
         out.extend(interior.iter().map(|o| {
@@ -606,6 +685,45 @@ pub struct Files {
     pub models: HashMap<String, String>,
     /// `name` (without extension) → path of its `.ytd`.
     pub textures: HashMap<String, String>,
+    /// The names of `textures` by their hash, made when first asked for.
+    texture_hashes: std::sync::OnceLock<HashMap<u32, String>>,
+}
+
+impl Files {
+    /// The texture dictionary `txd` as the files name it, and its path:
+    /// found whether written in another case or by its hash (`hash_…`),
+    /// as archetypes often name theirs.
+    pub fn texture_file(&self, txd: &str) -> Option<(&str, &str)> {
+        if let Some((name, path)) = find_named(&self.textures, txd) {
+            return Some((name, path));
+        }
+        let hash = hash_of(&txd.to_ascii_lowercase())?;
+        let hashes = self.texture_hashes.get_or_init(|| {
+            self.textures.keys().map(|n| (rage_core::hash::joaat(&n.to_ascii_lowercase()), n.clone())).collect()
+        });
+        let (name, path) = self.textures.get_key_value(hashes.get(&hash)?)?;
+        Some((name, path))
+    }
+}
+
+/// The hash a name written as `hash_…` stands for.
+fn hash_of(name: &str) -> Option<u32> {
+    let hex = name.get(..5).filter(|p| p.eq_ignore_ascii_case("hash_")).and(name.get(5..))?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// The ways the game's files write a name: as it is, in lower case, and by
+/// its hash (`hash_…`, the digits in either case). A name known only by its
+/// hash is written so in some files and in other cases in others.
+fn spellings(name: &str) -> [String; 4] {
+    let lower = name.to_ascii_lowercase();
+    let hash = hash_of(&lower).unwrap_or_else(|| rage_core::hash::joaat(&lower));
+    [name.to_owned(), lower, format!("hash_{hash:08x}"), format!("hash_{hash:08X}")]
+}
+
+/// The entry of `map` for `name` in any of its [`spellings`].
+pub(crate) fn find_named<'a, V>(map: &'a HashMap<String, V>, name: &str) -> Option<(&'a String, &'a V)> {
+    spellings(name).iter().find_map(|n| map.get_key_value(n))
 }
 
 /// The name map files call a file by: one whose name is not known (RDR2:
@@ -647,6 +765,24 @@ pub fn load_models(
     load_placed(world, files, (game_dir, keys, 0), &shown, progress)
 }
 
+/// The models wanted from one file: their names, their members in a dictionary, and where they stand.
+type Wanted<'a> = Vec<(&'a str, Option<u32>, Vec<Mat4>)>;
+
+/// The archetypes of `placed` by the file each model is read from: its own, or the drawable dictionary it is
+/// kept in (read once for all of its members).
+fn wanted_by_file<'a>(world: &World, files: &'a Files, placed: &'a [Placed]) -> Vec<(&'a str, Wanted<'a>)> {
+    let mut by_archetype: HashMap<&str, Vec<Mat4>> = HashMap::new();
+    for p in placed {
+        by_archetype.entry(p.archetype.as_str()).or_default().push(p.transform);
+    }
+    let mut by_file: HashMap<&str, Wanted> = HashMap::new();
+    for (name, transforms) in by_archetype {
+        let Some((vpath, member)) = model_file(world, files, name) else { continue };
+        by_file.entry(vpath).or_default().push((name, member, transforms));
+    }
+    by_file.into_iter().collect()
+}
+
 /// Loads every archetype of `placed` once, with its texture dictionary and,
 /// for what that lacks, the ones above it. `side`: how wide and high the
 /// textures of the dictionaries are kept at most (0: as they are).
@@ -658,25 +794,13 @@ fn load_placed(
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Vec<(String, crate::models::LoadedModel, Vec<Mat4>)> {
     let (game_dir, keys, side) = game;
-    let mut by_archetype: HashMap<&str, Vec<Mat4>> = HashMap::new();
-    for p in placed {
-        by_archetype.entry(p.archetype.as_str()).or_default().push(p.transform);
-    }
-    // By the file each model is read from: its own, or the drawable dictionary it is kept in
-    // (read once for all of its members).
-    // By file: the models' names, their members in a dictionary, and where they stand.
-    type Wanted<'a> = Vec<(&'a str, Option<u32>, Vec<Mat4>)>;
-    let mut by_file: HashMap<&str, Wanted> = HashMap::new();
-    for (name, transforms) in by_archetype {
-        let Some((vpath, member)) = model_file(world, files, name) else { continue };
-        by_file.entry(vpath).or_default().push((name, member, transforms));
-    }
-    let list: Vec<(&str, Wanted)> = by_file.into_iter().collect();
+    let list = wanted_by_file(world, files, placed);
     let (total, done) = (list.len(), std::sync::atomic::AtomicUsize::new(0));
     progress(0, total);
     let read = |txd: &str| {
-        let tpath = files.textures.get(txd)?;
-        crate::models::dictionary_at(tpath, side, || shared::read(game_dir, keys.clone(), tpath))
+        let (name, tpath) = files.texture_file(txd)?;
+        let dictionary = crate::models::dictionary_at(tpath, side, || shared::read(game_dir, keys.clone(), tpath))?;
+        Some((name.to_owned(), dictionary))
     };
     list.into_par_iter()
         .flat_map_iter(|(vpath, wanted)| {
@@ -694,7 +818,7 @@ fn load_placed(
                     None => file.take().or_else(|| dictionary.as_deref().cloned()),
                 };
                 let Some(mut model) = model else { continue };
-                let own = world.archetypes.get(name).and_then(|a| a.textures.as_deref());
+                let own = archetype_textures::archetype_dictionary(world, name);
                 shared::add_textures(&mut model, own, &world.parents, &read);
                 out.push((name.to_owned(), model, transforms));
             }
@@ -726,15 +850,13 @@ fn dictionary(
 /// The file an archetype's model is read from, and the hash of its name
 /// there when it is one drawable of a dictionary.
 fn model_file<'a>(world: &World, files: &'a Files, name: &str) -> Option<(&'a str, Option<u32>)> {
-    if let Some(vpath) = files.models.get(name) {
+    if let Some((_, vpath)) = find_named(&files.models, name) {
         return Some((vpath, None));
     }
-    let dictionary = world.archetypes.get(name)?.drawables.as_deref()?;
-    let vpath = files.models.get(dictionary)?;
-    let hash = match name.strip_prefix("hash_") {
-        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-        None => rage_core::hash::joaat(name),
-    };
+    let dictionary = find_named(&world.archetypes, name)?.1.drawables.as_deref()?;
+    let (_, vpath) = find_named(&files.models, dictionary)?;
+    let lower = name.to_ascii_lowercase();
+    let hash = hash_of(&lower).unwrap_or_else(|| rage_core::hash::joaat(&lower));
     Some((vpath, Some(hash)))
 }
 

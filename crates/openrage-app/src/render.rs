@@ -104,6 +104,8 @@ pub struct Materials {
     images: Vec<Arc<Image>>,
     /// Indices into `images` per drawable and shader.
     per_shader: Vec<Vec<Slots>>,
+    /// Indices into `images` by lower-case texture name (and `#opaque`).
+    by_name: HashMap<String, Option<usize>>,
 }
 
 /// A shader's textures: indices into [`Materials::images`].
@@ -121,6 +123,10 @@ struct Slots {
     terrain: bool,
     /// GTA V terrain: the mask that mixes its layers ([`Materials::terrain_mask`]).
     mask: Option<usize>,
+    /// RDR2 terrain: `base` tints the layers ([`Materials::tinted`]).
+    tinted: bool,
+    /// GTA VI's near terrain: its cell from afar ([`Materials::far`]).
+    far: Option<usize>,
 }
 
 /// The four layers of terrain side by side as a picture (see
@@ -136,60 +142,89 @@ fn terrain_atlas_of(model: &LoadedModel, d: &rage_formats::drawable::Drawable, n
     Some(Image::decoded(side, side, atlas.data))
 }
 
+/// Decodes the pictures of a model's shaders, each name once.
+struct Decoder<'a> {
+    model: &'a LoadedModel,
+    images: Vec<Arc<Image>>,
+    by_name: HashMap<String, Option<usize>>,
+}
+
+impl Decoder<'_> {
+    /// The picture called `name` as an index into `images`; `opaque`: the
+    /// shader's alpha channel holds other data (skin shaders).
+    fn decode(&mut self, d: &rage_formats::drawable::Drawable, name: Option<&str>, opaque: bool) -> Option<usize> {
+        let name = name?;
+        let key = format!("{}{}", name.to_ascii_lowercase(), if opaque { "#opaque" } else { "" });
+        if let Some(known) = self.by_name.get(&key) {
+            return *known;
+        }
+        let image = self.picture(d, name, opaque);
+        let index = image.map(|image| {
+            self.images.push(image);
+            self.images.len() - 1
+        });
+        self.by_name.insert(key, index);
+        index
+    }
+
+    fn picture(&self, d: &rage_formats::drawable::Drawable, name: &str, opaque: bool) -> Option<Arc<Image>> {
+        let model = self.model;
+        let Some(t) = model.texture(d, name) else {
+            return terrain_atlas_of(model, d, name).map(Arc::new);
+        };
+        if let Some(shared) = model.shared_texture(name).filter(|s| !opaque && std::ptr::eq(&***s, t)) {
+            return Some(Image::shared(shared));
+        }
+        let mut rgba = t.to_rgba()?;
+        if opaque {
+            rgba.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+        }
+        Some(Arc::new(Image::decoded(t.width.max(1) as usize, t.height.max(1) as usize, rgba)))
+    }
+
+    /// The pictures of one shader.
+    fn slots(&mut self, d: &rage_formats::drawable::Drawable, s: &rage_formats::drawable::Shader) -> Slots {
+        if let Some(atlas) = s.terrain() {
+            let detail = self.decode(d, Some(atlas), false);
+            let base = self.decode(d, s.base_texture(), true);
+            let mask = self.decode(d, s.terrain_mask(), false);
+            let tinted = s.terrain_tint().is_some() && base.is_some() && mask.is_some();
+            // As the game has it, so all pieces of a cell share the one picture.
+            let far = self.decode(d, s.terrain_far(), false).filter(|_| !tinted);
+            let terrain = detail.is_some();
+            return Slots { base, detail, terrain, mask, tinted, far, ..Slots::default() };
+        }
+        let opaque = rage_formats::shaders::alpha_is_not_opacity(s.name_hash);
+        Slots {
+            base: self.decode(d, s.base_texture(), opaque),
+            overlay: self.decode(d, s.overlay_texture(), false),
+            detail: self.decode(d, s.ground_texture(), false),
+            normal: self.decode(d, s.sampler(param::BUMP_TEX), false),
+            specular: self.decode(d, s.sampler(param::SPECULAR_TEX), false),
+            ..Slots::default()
+        }
+    }
+}
+
 impl Materials {
     /// Decodes the textures of every shader of every drawable.
     pub fn new(model: &LoadedModel) -> Self {
-        let mut by_name: HashMap<String, Option<usize>> = HashMap::new();
-        let mut images: Vec<Arc<Image>> = Vec::new();
-        // `opaque`: the shader's alpha channel holds other data (skin shaders).
-        let mut decode = |d: &rage_formats::drawable::Drawable, name: Option<&str>, opaque: bool| {
-            let name = name?;
-            let key = format!("{}{}", name.to_ascii_lowercase(), if opaque { "#opaque" } else { "" });
-            *by_name.entry(key).or_insert_with(|| {
-                let Some(t) = model.texture(d, name) else {
-                    images.push(Arc::new(terrain_atlas_of(model, d, name)?));
-                    return Some(images.len() - 1);
-                };
-                if let Some(shared) = model.shared_texture(name).filter(|s| !opaque && std::ptr::eq(&***s, t)) {
-                    images.push(Image::shared(shared));
-                    return Some(images.len() - 1);
-                }
-                let mut rgba = t.to_rgba()?;
-                if opaque {
-                    rgba.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
-                }
-                images.push(Arc::new(Image::decoded(t.width.max(1) as usize, t.height.max(1) as usize, rgba)));
-                Some(images.len() - 1)
-            })
-        };
-        let per_shader = model
-            .drawables
-            .iter()
-            .map(|(_, d)| {
-                d.shaders
-                    .iter()
-                    .map(|s| {
-                        let opaque = rage_formats::shaders::alpha_is_not_opacity(s.name_hash);
-                        if let Some(atlas) = s.terrain() {
-                            let detail = decode(d, Some(atlas), false);
-                            let base = decode(d, s.base_texture(), true);
-                            let mask = decode(d, s.terrain_mask(), false);
-                            return Slots { base, detail, terrain: detail.is_some(), mask, ..Slots::default() };
-                        }
-                        Slots {
-                            base: decode(d, s.base_texture(), opaque),
-                            overlay: decode(d, s.overlay_texture(), false),
-                            detail: decode(d, s.ground_texture(), false),
-                            normal: decode(d, s.sampler(param::BUMP_TEX), false),
-                            specular: decode(d, s.sampler(param::SPECULAR_TEX), false),
-                            terrain: false,
-                            mask: None,
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        Self { images, per_shader }
+        Self::build(model, Vec::new(), HashMap::new())
+    }
+
+    /// The textures of `model`, which differs from the model these were made
+    /// for only in the textures its shaders name (another livery): pictures
+    /// of the same name are taken over, only new ones are decoded.
+    pub fn retextured(&self, model: &LoadedModel) -> Self {
+        Self::build(model, self.images.clone(), self.by_name.clone())
+    }
+
+    fn build(model: &LoadedModel, images: Vec<Arc<Image>>, by_name: HashMap<String, Option<usize>>) -> Self {
+        let mut decoder = Decoder { model, images, by_name };
+        let per_shader =
+            model.drawables.iter().map(|(_, d)| d.shaders.iter().map(|s| decoder.slots(d, s)).collect()).collect();
+        let Decoder { images, by_name, .. } = decoder;
+        Self { images, per_shader, by_name }
     }
 
     fn slot(&self, drawable: usize, shader: u16) -> Slots {
@@ -208,12 +243,15 @@ impl Materials {
 
     /// The base texture of a drawable's shader, the overlay drawn over it with
     /// its alpha on the second UV set, the normal and the specular map. Ground
-    /// has what repeats over it in place of the overlay ([`Self::ground`]).
+    /// has what repeats over it in place of the overlay ([`Self::ground`]);
+    /// terrain with a mask has it in place of the specular map.
     pub fn pictures(&self, drawable: usize, shader: u16) -> [Option<&Arc<Image>>; 4] {
-        let Slots { base, overlay, detail, normal, specular, terrain, mask } = self.slot(drawable, shader);
-        // Terrain's fourth picture is the mask of how its layers mix, when it has one.
+        let Slots { base, overlay, detail, normal, specular, terrain, mask, far, .. } = self.slot(drawable, shader);
+        // Terrain's fourth picture is the mask of how its layers mix, when it
+        // has one; its third its cell from afar, as it has no normal map here.
         let fourth = if terrain { mask.or(specular) } else { specular };
-        [base, overlay.or(detail), normal, fourth].map(|i| i.map(|i| &self.images[i]))
+        let third = if terrain { far } else { normal };
+        [base, overlay.or(detail), third, fourth].map(|i| i.map(|i| &self.images[i]))
     }
 
     /// Whether the second of a shader's pictures is repeated over the ground,
@@ -231,7 +269,25 @@ impl Materials {
         self.slot(drawable, shader).terrain
     }
 
-    /// GTA V terrain with a mask ([`rage_formats::drawable::Shader::terrain_mask`]):
+    /// Whether the shader is GTA VI's near terrain with the picture of its
+    /// cell from afar ([`rage_formats::drawable::Shader::terrain_far`]), the
+    /// third of its pictures: 512 m wide and high, north at the top.
+    pub fn far(&self, drawable: usize, shader: u16) -> bool {
+        let slots = self.slot(drawable, shader);
+        slots.terrain && slots.far.is_some()
+    }
+
+    /// Whether the shader is RDR2 terrain in four layers
+    /// ([`rage_formats::drawable::Shader::terrain_tint`]) with its mask: its
+    /// layers repeat along the second UV set; its first picture tints them,
+    /// and its mask (the fourth) mixes them pixel by pixel
+    /// ([`rage_formats::drawable::lookup_layer_weights`]), both on the first.
+    pub fn tinted(&self, drawable: usize, shader: u16) -> bool {
+        let slots = self.slot(drawable, shader);
+        slots.terrain && slots.tinted
+    }
+
+    /// Terrain with a mask ([`rage_formats::drawable::Shader::terrain_mask`]):
     /// the mask's colour at `uv` (red, green, blue, alpha, from 0 to 1, mixed
     /// between the nearest four pixels); `None` without one.
     pub fn terrain_mask(&self, drawable: usize, shader: u16, uv: [f32; 2]) -> Option<[f32; 4]> {

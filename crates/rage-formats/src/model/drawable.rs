@@ -135,6 +135,9 @@ pub mod param {
     pub const DIFFUSE_SAMPLER: u32 = 0xf1fe2b71;
     /// `DiffuseTex2`: a second colour layer on the second UV set (vehicle liveries and signs).
     pub const DIFFUSE_TEX2: u32 = 0x0df47048;
+    /// GTA VI's far terrain: its normal map, `<cell>_slod_nm` or
+    /// `<cell>_lod_<part>_nm`. The game's name for it is not known.
+    pub const FAR_TERRAIN_NORMAL: u32 = 0xd7c3_8241;
     /// GTA VI: the colour of the second layer of layered shaders.
     pub const LAYER_1_TEX: u32 = 0x7d4f_12e2;
     /// GTA VI terrain: the colours of its first layer, which repeat over the
@@ -155,9 +158,19 @@ pub mod param {
     /// `diffusetexture_layer0` … `_layer3`: the colours of terrain's four
     /// layers, repeated along the first UV set.
     pub const TERRAIN_LAYERS: [u32; 4] = [0xce7b_968e, 0xd883_aa9e, 0x32b9_df09, 0x3d10_f3b7];
+    /// Legacy GTA V's names of the same: `TextureSampler_layer0` … `_layer3`.
+    pub const TERRAIN_LAYER_SAMPLERS: [u32; 4] = [0xd52b_11df, 0x2420_afd1, 0x3193_4ab6, 0x78b7_58fd];
+    /// Legacy GTA V's name of [`LOOKUP_TEX`]: `lookupSampler`.
+    pub const LOOKUP_SAMPLER: u32 = 0x88cc_3d90;
     /// Not a name of the game: the four layers of terrain side by side in one
     /// picture (see [`super::Shader::terrain`]), named by [`super::terrain_atlas_name`].
     pub const TERRAIN_ATLAS: u32 = 0x6f72_6174;
+    /// Not a name of the game: the colours of the whole cell a piece of GTA
+    /// VI's near terrain lies in, as it looks from afar (see [`super::Shader::terrain_far`]).
+    pub const TERRAIN_FAR: u32 = 0x6661_7274;
+    /// RDR2 `tintTexture`: the colours of a whole sector of terrain from
+    /// above, which tint its four layers (`terrain_uber_4lyr…` shaders).
+    pub const TERRAIN_TINT: u32 = 0x3fb7_964f;
     /// `DiffuseSampler2` (Legacy).
     pub const DIFFUSE_SAMPLER2: u32 = 0x0ad3a268;
     /// `DirtTex`, `SpecularTex`, `BumpTex`, `DamageTexture`.
@@ -184,7 +197,13 @@ pub mod param {
     /// (`carcols.ymt`), columns from dark to light.
     pub const VEH_TINT_PALETTE_TEX: u32 = 0x7b21acbf;
 
-    /// Parameters that hold the base colour.
+    /// GTA V `vehicle_paint6`'s camouflage pattern (name unknown; `tank_camo`
+    /// on the Rhino): the colour of the body, over a worn mask in
+    /// `DiffuseSampler`. Other paint shaders bind panel lines to it
+    /// (`volatol_panels`, mostly see-through): not their colour.
+    pub const CAMOUFLAGE: u32 = 0x0294_945c;
+
+    /// Parameters that hold the base colour, the first bound one wins.
     pub const BASE: [u32; 4] = [DIFFUSE_TEX, DIFFUSE_SAMPLER, TEXTURE_SAMPLER, LYR0_DIFFUSE_TEX];
     /// Parameters that never hold the base colour.
     pub const NOT_BASE: [u32; 11] = [
@@ -223,10 +242,15 @@ impl Shader {
     }
 
     /// Terrain in four layers (GTA V): the picture of its layers side by side
-    /// when it binds all four.
+    /// when it binds all four, by Enhanced's names or Legacy's.
     fn lay_terrain(&mut self) {
-        let [a, b, c, d] = param::TERRAIN_LAYERS.map(|p| self.sampler(p));
-        let Some(layers) = a.zip(b).zip(c).zip(d).map(|(((a, b), c), d)| [a, b, c, d]) else { return };
+        let four = |names: [u32; 4]| {
+            let [a, b, c, d] = names.map(|p| self.sampler(p));
+            a.zip(b).zip(c).zip(d).map(|(((a, b), c), d)| [a, b, c, d])
+        };
+        let Some(layers) = four(param::TERRAIN_LAYERS).or_else(|| four(param::TERRAIN_LAYER_SAMPLERS)) else {
+            return;
+        };
         let atlas = terrain_atlas_name(layers);
         self.samplers.push((param::TERRAIN_ATLAS, atlas));
     }
@@ -264,27 +288,38 @@ impl Shader {
     /// from the paint; decals: `roof_dirt`, alpha-blended in the game): those
     /// have no base colour texture.
     pub fn base_texture(&self) -> Option<&str> {
-        let is_detail = |n: &str| {
+        let is_detail = |n: &str| named_like_a_map(n);
+        let shader = crate::shaders::name(self.name_hash);
+        let paint = shader.is_some_and(|n| n.starts_with("vehicle_paint"));
+        // Paint shaders bind the game's generic stand-ins where a model has no
+        // picture of its own (`vehicle_generic_worn_env1`, `blank`, nearly or
+        // wholly see-through): the colour then comes from the paint.
+        let stand_in = |n: &str| {
             let n = n.to_ascii_lowercase();
-            ["_n", "_s", "_normal", "_spec", "_bump", "_dirt", "_mask", "_detail", "_ao"]
-                .iter()
-                .any(|suffix| n.ends_with(suffix))
-                || n.contains("normal")
-                || n.contains("spec")
-                || n.contains("dirt")
-                || n.contains("mud")
-                || n.starts_with("detail")
+            paint && (n == "blank" || n.starts_with("vehicle_generic_"))
         };
+        if shader.is_some_and(|n| n.starts_with("vehicle_paint6"))
+            && let Some(camouflage) = self.sampler(param::CAMOUFLAGE)
+            && !stand_in(camouflage)
+        {
+            return Some(camouflage);
+        }
         if let Some(name) = param::BASE.iter().find_map(|&h| self.sampler(h)) {
-            let vehicle = crate::shaders::name(self.name_hash).is_some_and(|n| n.starts_with("vehicle_"));
-            let placeholder = vehicle && is_detail(name);
-            return (!placeholder).then_some(name);
+            let vehicle = shader.is_some_and(|n| n.starts_with("vehicle_"));
+            // `pcj_detail`, `tank_detail`: colour pictures of the parts, not detail maps.
+            let placeholder = vehicle && is_detail(name) && !name.to_ascii_lowercase().ends_with("_detail");
+            return (!placeholder && !stand_in(name)).then_some(name);
+        }
+        // A colour of another name (`DiffuseHfSampler`, `TextureSampler_layer0`, …).
+        if let Some((_, name)) = self.samplers.iter().find(|(h, n)| holds_colour(*h) == Some(true) && !stand_in(n)) {
+            return Some(name);
         }
         // Bound only to parameters that are known not to be the base colour
-        // (e.g. a livery in `DiffuseTex2`, which uses the second UV set).
+        // (e.g. a livery in `DiffuseTex2`, which uses the second UV set, or a
+        // normal map in `BumpSampler2`): never taken for the colour.
         let secondary = |n: &str| {
             let mut bound = self.samplers.iter().filter(|(_, s)| s == n).peekable();
-            bound.peek().is_some() && bound.all(|(h, _)| param::NOT_BASE.contains(h))
+            bound.peek().is_some() && bound.all(|(h, _)| holds_colour(*h) == Some(false))
         };
         // No fallback: shaders like vehicle paint have no colour texture at all.
         self.textures.iter().find(|t| !is_detail(t) && !secondary(t)).map(String::as_str)
@@ -309,13 +344,174 @@ impl Shader {
         self.sampler(param::TERRAIN_ATLAS)
     }
 
+    /// GTA VI's near terrain: the picture of its whole cell (512 m, north at
+    /// the top) as it looks from afar. The game colours its layers further
+    /// (by the vertices and by pictures, each layer as its shader says); this
+    /// picture holds the outcome, so the layers are brought to its colours.
+    pub fn terrain_far(&self) -> Option<&str> {
+        self.terrain().and(self.sampler(param::TERRAIN_FAR))
+    }
+
+    /// RDR2 terrain in four layers (`terrain_uber_4lyr…`): the picture of a
+    /// whole sector from above that tints its layers, which repeat along the
+    /// second UV set; its mask ([`Self::terrain_mask`]) lies on the first and
+    /// mixes them by itself ([`lookup_layer_weights`]).
+    ///
+    /// GTA VI's terrain binds the same parameter, but not as its colour: its
+    /// base colour is its first layer, and what it binds there is the colour
+    /// of the grass of its cell or a pattern of dirt. That is not this.
+    pub fn terrain_tint(&self) -> Option<&str> {
+        let tint = self.terrain().and(self.sampler(param::TERRAIN_TINT))?;
+        (self.base_texture() == Some(tint)).then_some(tint)
+    }
+
     /// GTA V terrain in four layers with a mask: a picture whose blue and
     /// green mix the layers like the second vertex colour, on the second UV
     /// set (the first if there is none), where the vertices let it
     /// ([`Mesh::layer_blend`]).
     pub fn terrain_mask(&self) -> Option<&str> {
-        self.terrain().and(self.sampler(param::LOOKUP_TEX))
+        self.terrain().and(self.sampler(param::LOOKUP_TEX).or_else(|| self.sampler(param::LOOKUP_SAMPLER)))
     }
+}
+
+/// Whether a texture's name says it is a map of something other than colour
+/// (normals, specular, dirt, …): `wall_n`, `wall_nm`, `brick_nrm02`, `door_spec`.
+fn named_like_a_map(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    // A number after the kind of map: `wall_n2`, `wall_nrm_01`.
+    let stem = n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    const SUFFIXES: [&str; 14] = [
+        "_n", "_s", "_nm", "_nrm", "_norm", "_nml", "_normal", "_spec", "_bump", "_bmp", "_dirt", "_mask", "_detail",
+        "_ao",
+    ];
+    SUFFIXES.iter().any(|suffix| n.ends_with(suffix) || stem.ends_with(suffix))
+        || n.contains("normal")
+        || n.contains("spec")
+        || n.contains("dirt")
+        || n.contains("mud")
+        || n.starts_with("detail")
+}
+
+/// Texture parameters whose names the game's files keep by hash only, beyond
+/// those [`crate::openformats`] writes: RDR2's and GTA VI's, and GTA V's rarer ones.
+const MORE_TEXTURE_PARAMS: &[&str] = &[
+    "NormalTex",
+    "NormalSampler",
+    "NormalMapTex",
+    "SpecularSampler",
+    "SpecTex",
+    "BumpTex2",
+    "DetailTex2",
+    "DetailNormalTex",
+    "DetailBumpSampler",
+    "lyr0NormalTex",
+    "lyr1NormalTex",
+    "lyr1DiffuseTex",
+    "lyr0SpecularTex",
+    "lyr1SpecularTex",
+    "MaterialIdTex",
+    "HeightTex",
+    "HeightMapTex",
+    "AmbientOcclusionTex",
+    "OcclusionTex",
+    "EmissiveTex",
+    "EmissiveSampler",
+    "WrinkleTex",
+    "DiffuseSampler3",
+    "DiffuseTex3",
+    // Water: which way it flows, its fog and foam.
+    "FlowTexture",
+    "FogSampler",
+    "FogTexture",
+    "FoamTexture",
+    // GTA V Enhanced's terrain in four layers.
+    "diffusetexture_layer0",
+    "diffusetexture_layer1",
+    "diffusetexture_layer2",
+    "diffusetexture_layer3",
+    "bumptexture_layer0",
+    "bumptexture_layer1",
+    "bumptexture_layer2",
+    "bumptexture_layer3",
+    "heightMapTextureLayer0",
+    "heightMapTextureLayer1",
+    "heightMapTextureLayer2",
+    "heightMapTextureLayer3",
+    "lookuptexture",
+];
+
+/// Whether a texture parameter holds the colour of what is drawn (`true`),
+/// something else (`false`: normals, specular, dirt, masks, …), as told by
+/// its name; `None` where its name is not known or does not tell.
+pub fn holds_colour(hash: u32) -> Option<bool> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    if param::BASE.contains(&hash) {
+        return Some(true);
+    }
+    if param::NOT_BASE.contains(&hash) {
+        return Some(false);
+    }
+    static NAMES: OnceLock<HashMap<u32, String>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let known = crate::openformats::PARAMS.iter().filter(|(_, numbers)| *numbers == 0).map(|(n, _)| *n);
+        known
+            .chain(MORE_TEXTURE_PARAMS.iter().copied())
+            .map(|n| (rage_core::hash::joaat(n), n.to_ascii_lowercase()))
+            .collect()
+    });
+    names.get(&hash).and_then(|name| colour_by_name(name))
+}
+
+/// [`holds_colour`] for a texture parameter of this name (lower case).
+fn colour_by_name(name: &str) -> Option<bool> {
+    if holds_no_colour(name) {
+        return Some(false);
+    }
+    // Of terrain's four layers, the first is taken for the colour.
+    if ["layer1", "layer2", "layer3"].iter().any(|l| name.ends_with(l)) {
+        return None;
+    }
+    let first_layer = name == "texturesampler" || name == "texturesampler_layer0";
+    (name.contains("diffuse") || first_layer || name == "platebgsampler").then_some(true)
+}
+
+/// Whether a texture parameter's name (lower case) tells it holds something
+/// other than the colour: drawn over it, or normals, specular, masks, ….
+fn holds_no_colour(name: &str) -> bool {
+    // Of the second layer or another UV set, drawn over the colour: not it.
+    let over = name.ends_with("sampler2") || name.ends_with("tex2") || name.starts_with("lyr1");
+    const OTHER: [&str; 19] = [
+        "bump",
+        "normal",
+        "spec",
+        "detail",
+        "dirt",
+        "damage",
+        "height",
+        "noise",
+        "mask",
+        "lookup",
+        "palette",
+        "environment",
+        "flow",
+        "foam",
+        "fog",
+        "stipple",
+        "wrinkle",
+        "occlusion",
+        "emissive",
+    ];
+    over || OTHER.iter().any(|o| name.contains(o)) || name == "materialidtex"
+}
+
+/// How much of each of RDR2 terrain's four layers shows where its mask
+/// ([`Shader::terrain_tint`]) has this colour (red, green, blue, from 0 to
+/// 1): red lays the second layer over the first, green the third over
+/// those, blue the fourth over all; black is the first layer alone.
+pub fn lookup_layer_weights([red, green, blue, ..]: [f32; 4]) -> [f32; 4] {
+    let [r, g, b] = [red, green, blue].map(|v| v.clamp(0.0, 1.0));
+    [(1.0 - r) * (1.0 - g) * (1.0 - b), r * (1.0 - g) * (1.0 - b), g * (1.0 - b), b]
 }
 
 /// How much of each of terrain's four layers shows: blue mixes the first
@@ -948,9 +1144,7 @@ fn read_shader(res: &Resource, s: u64, layout_gen: Gen) -> Result<Shader, Resour
         }
     }
     shader.lay_ground();
-    if layout_gen != Gen::Rdr2 {
-        shader.lay_terrain();
-    }
+    shader.lay_terrain();
     Ok(shader)
 }
 
@@ -958,16 +1152,22 @@ fn read_shader(res: &Resource, s: u64, layout_gen: Gen) -> Result<Shader, Resour
 /// between the first and second and between the third and fourth, green
 /// between those two pairs ([`layer_weights`]); where its shader has a mask,
 /// the vertices keep what the mask is mixed with ([`Mesh::layer_blend`]).
-/// Other meshes, and RDR2's, whose second colour means something else, are
-/// left without weights.
+/// RDR2's terrain is mixed by its mask alone, pixel by pixel
+/// ([`Shader::terrain_tint`]): its vertices say nothing. Other meshes, and
+/// RDR2's others, whose second colour means something else, are left
+/// without weights.
 fn mix_terrain_layers(d: &mut Drawable, layout_gen: Gen) {
     for mesh in &mut d.meshes {
         let shader = d.shaders.get(usize::from(mesh.shader));
         let terrain = shader.is_some_and(|s| s.terrain().is_some());
         let masked = shader.is_some_and(|s| s.terrain_mask().is_some());
         let n = mesh.positions.len();
+        if layout_gen == Gen::Rdr2 {
+            mesh.layer_weights = Vec::new();
+            continue;
+        }
         let own = mesh.layer_weights.len() == n;
-        if layout_gen == Gen::Rdr2 || !terrain || !(own || masked) {
+        if !terrain || !(own || masked) {
             mesh.layer_weights = Vec::new();
             continue;
         }
